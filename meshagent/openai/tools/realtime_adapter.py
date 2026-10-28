@@ -36,6 +36,7 @@ from meshagent.agents.agent_event_reader import (
     _BufferedToolCall,
 )
 from meshagent.openai.tools.event_publisher import make_realtime_agent_event_publisher
+from meshagent.openai.tools.realtime_credentials import create_client_connection
 from meshagent.openai.tools.responses_adapter import (
     OpenAIResponsesToolResponseAdapter,
     ResponsesToolBundle,
@@ -1026,29 +1027,11 @@ class OpenAIRealtimeAdapter(LLMAdapter[dict[str, Any]]):
         if llm_authorization_token is not None:
             extra_headers["Meshagent-Llm-Delegation"] = llm_authorization_token
         headers = self._websocket_headers(openai=openai, extra_headers=extra_headers)
-        if protocol == "websocket":
-            return LLMRealtimeConnectionInfo(
-                protocol=protocol,
-                url=self._http_base_url_to_ws_realtime_url(
-                    base_url=str(openai.base_url),
-                    model=realtime_model,
-                ),
-                headers=headers,
-                web_only_protocol=None,
-            )
-        headers = {
-            key: value
-            for key, value in headers.items()
-            if key.lower() not in {"content-type", "content-length"}
-        }
-        return LLMRealtimeConnectionInfo(
-            protocol=protocol,
-            url=self._http_base_url_to_webrtc_realtime_url(
-                base_url=str(openai.base_url),
-                model=realtime_model,
-            ),
+        return await create_client_connection(
+            base_url=str(openai.base_url),
             headers=headers,
-            web_only_protocol=None,
+            protocol=protocol,
+            model=realtime_model,
         )
 
     def _websocket_headers(
