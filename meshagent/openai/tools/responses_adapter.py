@@ -1903,6 +1903,24 @@ class ResponsesToolBundle:
     def function_tool_definitions(self) -> list[dict[str, Any]]:
         return copy.deepcopy(self._function_tool_definitions)
 
+    def native_tools(self) -> list["OpenAIResponsesTool"]:
+        return [
+            tool
+            for tool in self._tools_by_name.values()
+            if isinstance(tool, OpenAIResponsesTool)
+        ]
+
+    def mcp_approval_tool(self, server_label: str) -> "MCPTool":
+        tools = [
+            tool
+            for tool in self.native_tools()
+            if isinstance(tool, MCPTool)
+            and any(server.server_label == server_label for server in tool.servers)
+        ]
+        if len(tools) != 1:
+            raise RoomException("MCP approval requires one matching configured server")
+        return tools[0]
+
     async def execute(
         self, *, context: ToolContext, tool_call: ResponseFunctionToolCall
     ) -> Content | AsyncIterable[Any]:
@@ -4666,128 +4684,129 @@ class OpenAIResponsesAdapter(LLMAdapter[dict[str, Any]]):
                                         with tracer.start_as_current_span(
                                             "llm.handle_tool_call"
                                         ) as span:
-                                            for toolkit in toolkits:
-                                                for tool in toolkit.tools:
-                                                    if isinstance(
-                                                        tool, OpenAIResponsesTool
-                                                    ):
-                                                        arguments = message.model_dump(
-                                                            mode="json"
-                                                        )
-                                                        span.set_attributes(
-                                                            {
-                                                                "type": message.type,
-                                                                "arguments": safe_json_dump(
-                                                                    arguments
-                                                                ),
-                                                            }
-                                                        )
+                                            arguments = message.model_dump(mode="json")
+                                            output_tools = (
+                                                [
+                                                    tool_bundle.mcp_approval_tool(
+                                                        arguments["server_label"]
+                                                    )
+                                                ]
+                                                if message.type
+                                                == "mcp_approval_request"
+                                                else tool_bundle.native_tools()
+                                            )
+                                            for tool in output_tools:
+                                                span.set_attributes(
+                                                    {
+                                                        "type": message.type,
+                                                        "arguments": safe_json_dump(
+                                                            arguments
+                                                        ),
+                                                    }
+                                                )
 
-                                                        handlers = tool.get_open_ai_output_handlers()
-                                                        if message.type in handlers:
-                                                            tool_context = ToolContext(
-                                                                caller=caller,
+                                                handlers = (
+                                                    tool.get_open_ai_output_handlers()
+                                                )
+                                                if message.type in handlers:
+                                                    tool_context = ToolContext(
+                                                        caller=caller,
+                                                        event_handler=event_handler,
+                                                    )
+
+                                                    try:
+                                                        publish_handler_events = (
+                                                            message.type
+                                                            != "image_generation_call"
+                                                        )
+                                                        if (
+                                                            event_handler is not None
+                                                            and publish_handler_events
+                                                        ):
+                                                            event_handler(
+                                                                {
+                                                                    "type": "meshagent.handler.added",
+                                                                    "item": message.model_dump(
+                                                                        mode="json"
+                                                                    ),
+                                                                }
+                                                            )
+
+                                                        result = await handlers[
+                                                            message.type
+                                                        ](
+                                                            tool_context,
+                                                            **arguments,
+                                                        )
+                                                        if isinstance(
+                                                            result,
+                                                            AsyncIterable,
+                                                        ):
+                                                            result = await _consume_streaming_tool_items(
+                                                                tool_name=message.type,
+                                                                tool_call_id=(
+                                                                    arguments.get(
+                                                                        "call_id"
+                                                                    )
+                                                                    if isinstance(
+                                                                        arguments,
+                                                                        dict,
+                                                                    )
+                                                                    else None
+                                                                ),
+                                                                item_id=(
+                                                                    arguments.get("id")
+                                                                    if isinstance(
+                                                                        arguments,
+                                                                        dict,
+                                                                    )
+                                                                    else None
+                                                                ),
+                                                                stream=result,
                                                                 event_handler=event_handler,
                                                             )
 
-                                                            try:
-                                                                publish_handler_events = (
-                                                                    message.type
-                                                                    != "image_generation_call"
-                                                                )
-                                                                if (
-                                                                    event_handler
-                                                                    is not None
-                                                                    and publish_handler_events
-                                                                ):
-                                                                    event_handler(
-                                                                        {
-                                                                            "type": "meshagent.handler.added",
-                                                                            "item": message.model_dump(
-                                                                                mode="json"
-                                                                            ),
-                                                                        }
-                                                                    )
+                                                    except Exception as e:
+                                                        if event_handler is not None:
+                                                            event_handler(
+                                                                {
+                                                                    "type": "meshagent.handler.done",
+                                                                    "error": f"{e}",
+                                                                }
+                                                            )
 
-                                                                result = await handlers[
-                                                                    message.type
-                                                                ](
-                                                                    tool_context,
-                                                                    **arguments,
-                                                                )
-                                                                if isinstance(
-                                                                    result,
-                                                                    AsyncIterable,
-                                                                ):
-                                                                    result = await _consume_streaming_tool_items(
-                                                                        tool_name=message.type,
-                                                                        tool_call_id=(
-                                                                            arguments.get(
-                                                                                "call_id"
-                                                                            )
-                                                                            if isinstance(
-                                                                                arguments,
-                                                                                dict,
-                                                                            )
-                                                                            else None
-                                                                        ),
-                                                                        item_id=(
-                                                                            arguments.get(
-                                                                                "id"
-                                                                            )
-                                                                            if isinstance(
-                                                                                arguments,
-                                                                                dict,
-                                                                            )
-                                                                            else None
-                                                                        ),
-                                                                        stream=result,
-                                                                        event_handler=event_handler,
-                                                                    )
+                                                        raise
 
-                                                            except Exception as e:
-                                                                if (
-                                                                    event_handler
-                                                                    is not None
-                                                                ):
-                                                                    event_handler(
-                                                                        {
-                                                                            "type": "meshagent.handler.done",
-                                                                            "error": f"{e}",
-                                                                        }
-                                                                    )
+                                                    if (
+                                                        event_handler is not None
+                                                        and publish_handler_events
+                                                    ):
+                                                        done_item = result
+                                                        if isinstance(
+                                                            done_item, Content
+                                                        ):
+                                                            done_item = (
+                                                                done_item.to_json()
+                                                            )
+                                                        event_handler(
+                                                            {
+                                                                "type": "meshagent.handler.done",
+                                                                "item": done_item,
+                                                            }
+                                                        )
 
-                                                                raise
+                                                    if result is not None:
+                                                        span.set_attribute(
+                                                            "result",
+                                                            json.dumps(
+                                                                result,
+                                                                ensure_ascii=False,
+                                                                default=str,
+                                                            ),
+                                                        )
+                                                        return [result], False
 
-                                                            if (
-                                                                event_handler
-                                                                is not None
-                                                                and publish_handler_events
-                                                            ):
-                                                                done_item = result
-                                                                if isinstance(
-                                                                    done_item, Content
-                                                                ):
-                                                                    done_item = done_item.to_json()
-                                                                event_handler(
-                                                                    {
-                                                                        "type": "meshagent.handler.done",
-                                                                        "item": done_item,
-                                                                    }
-                                                                )
-
-                                                            if result is not None:
-                                                                span.set_attribute(
-                                                                    "result",
-                                                                    json.dumps(
-                                                                        result,
-                                                                        ensure_ascii=False,
-                                                                        default=str,
-                                                                    ),
-                                                                )
-                                                                return [result], False
-
-                                                            return [], False
+                                                    return [], False
 
                                             if message.type in {
                                                 "compaction",
@@ -5148,29 +5167,21 @@ class OpenAIResponsesAdapter(LLMAdapter[dict[str, Any]]):
                                                                 )
 
                                                 else:
-                                                    for toolkit in toolkits:
-                                                        for tool in toolkit.tools:
-                                                            if isinstance(
-                                                                tool,
-                                                                OpenAIResponsesTool,
-                                                            ):
-                                                                callbacks = tool.get_open_ai_stream_callbacks()
+                                                    for (
+                                                        tool
+                                                    ) in tool_bundle.native_tools():
+                                                        callbacks = tool.get_open_ai_stream_callbacks()
 
-                                                                if (
-                                                                    event.type
-                                                                    in callbacks
-                                                                ):
-                                                                    tool_context = ToolContext(
-                                                                        caller=caller,
-                                                                        event_handler=event_handler,
-                                                                    )
+                                                        if event.type in callbacks:
+                                                            tool_context = ToolContext(
+                                                                caller=caller,
+                                                                event_handler=event_handler,
+                                                            )
 
-                                                                    await callbacks[
-                                                                        event.type
-                                                                    ](
-                                                                        tool_context,
-                                                                        **event.to_dict(),
-                                                                    )
+                                                            await callbacks[event.type](
+                                                                tool_context,
+                                                                **event.to_dict(),
+                                                            )
 
                                                 if len(final_outputs) > 0:
                                                     return final_outputs[0]
@@ -5902,11 +5913,12 @@ class MCPTool(OpenAIResponsesTool):
     def with_tool_call_approval_handler(
         self, handler: ToolCallApprovalHandler | None
     ) -> "MCPTool":
-        return MCPTool(
-            name=self.name,
-            servers=[*self.servers],
-            tool_call_approval_handler=handler,
-        )
+        if handler is None:
+            return self
+        tool = copy.copy(self)
+        tool.servers = [*self.servers]
+        tool._tool_call_approval_handler = handler
+        return tool
 
     def get_open_ai_tool_definitions(self):
         defs = []
@@ -6123,7 +6135,7 @@ class MCPTool(OpenAIResponsesTool):
 
         handler = self._tool_call_approval_handler
         if handler is None:
-            return True
+            return False
 
         parsed_arguments: dict[str, Any] | None = None
         try:
