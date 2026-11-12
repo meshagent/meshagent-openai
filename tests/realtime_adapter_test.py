@@ -374,28 +374,19 @@ def test_list_models_uses_supported_output_modalities_over_response_default() ->
 
 
 @pytest.mark.asyncio
-async def test_create_realtime_connection_delegates_to_credential_exchange(
-    monkeypatch,
-) -> None:
-    from meshagent.agents.adapter import LLMRealtimeConnectionInfo
-
-    async def exchange(**kwargs):
-        assert kwargs["base_url"] == "https://api.openai.test/v1/"
-        assert kwargs["model"] == "gpt-realtime-test"
-        assert kwargs["headers"]["Authorization"] == "Bearer test-key"
-        return LLMRealtimeConnectionInfo(
-            protocol="webrtc",
-            url="https://api.openai.test/v1/realtime/calls",
-            headers={"Authorization": "Bearer ek_ephemeral"},
-        )
-
-    monkeypatch.setattr(
-        "meshagent.openai.tools.realtime_adapter.create_client_connection", exchange
-    )
+async def test_create_realtime_connection_returns_webrtc_endpoint() -> None:
     connection = await _adapter().create_realtime_connection(
-        protocol="webrtc", model="gpt-realtime-test"
+        protocol="webrtc",
+        model="gpt-realtime-test",
     )
-    assert connection.headers == {"Authorization": "Bearer ek_ephemeral"}
+
+    assert connection.protocol == "webrtc"
+    assert connection.url == (
+        "https://api.openai.test/v1/realtime/calls?model=gpt-realtime-test"
+    )
+    assert connection.headers["Authorization"] == "Bearer test-key"
+    assert "content-type" not in {key.lower() for key in connection.headers}
+    assert "content-length" not in {key.lower() for key in connection.headers}
 
 
 @pytest.mark.asyncio
