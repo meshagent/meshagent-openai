@@ -64,6 +64,7 @@ from meshagent.agents.agent_event_reader import (
 
 from meshagent.tools.script import DEFAULT_CONTAINER_MOUNT_SPEC
 
+from meshagent.openai.tools.schema import function_schema_supports_strict
 from meshagent.api.specs.service import ContainerMountSpec
 from meshagent.api.error_codes import ErrorCode
 import json
@@ -1823,6 +1824,9 @@ class ResponsesToolBundle:
                     if v.defs is not None:
                         fn["parameters"]["$defs"] = v.defs
 
+                    if v.validates_input_in_executor and not v.strict:
+                        fn["strict"] = function_schema_supports_strict(fn["parameters"])
+
                     if tool_search is not None:
                         fn["defer_loading"] = True
                         has_deferred_function_tools = True
@@ -2077,8 +2081,16 @@ class OpenAIResponsesToolResponseAdapter(ToolResponseAdapter):
                 span.set_attribute("kind", "text")
 
                 if isinstance(response, FileContent):
-                    text_file = await self.file_content_to_text_content(
-                        content=response
+                    normalized_mime_type = _normalize_mime_type(response.mime_type)
+                    native_attachment = (
+                        normalized_mime_type == "application/pdf"
+                        or normalized_mime_type
+                        in _OPENAI_RESPONSES_INLINE_IMAGE_MIME_TYPES
+                    )
+                    text_file = (
+                        None
+                        if native_attachment
+                        else await self.file_content_to_text_content(content=response)
                     )
                     if text_file is not None:
                         if _is_html_mime_type(response.mime_type):
@@ -2090,7 +2102,7 @@ class OpenAIResponsesToolResponseAdapter(ToolResponseAdapter):
                             "call_id": tool_call.call_id,
                             "type": "function_call_output",
                         }
-                    elif response.mime_type and response.mime_type.startswith("image/"):
+                    elif normalized_mime_type.startswith("image/"):
                         span.set_attribute(
                             "output", f"image: {response.name}, {response.mime_type}"
                         )
@@ -2099,7 +2111,7 @@ class OpenAIResponsesToolResponseAdapter(ToolResponseAdapter):
                             "output": [
                                 {
                                     "type": "input_image",
-                                    "image_url": f"data:{response.mime_type};base64,{base64.b64encode(response.data).decode()}",
+                                    "image_url": f"data:{normalized_mime_type};base64,{base64.b64encode(response.data).decode()}",
                                 }
                             ],
                             "call_id": tool_call.call_id,
@@ -2110,7 +2122,6 @@ class OpenAIResponsesToolResponseAdapter(ToolResponseAdapter):
                             "output", f"file: {response.name}, {response.mime_type}"
                         )
 
-                        normalized_mime_type = _normalize_mime_type(response.mime_type)
                         if _is_openai_responses_inline_file_mime_type(
                             normalized_mime_type
                         ):

@@ -68,7 +68,6 @@ def validate_schema(schema, path="root", depth=0, stats=None):
 
     Note: This code is up to date as of January 21, 2024
     """
-    print(f"Validating schema at {path}...")
 
     # Initialize stats
     if stats is None:
@@ -251,3 +250,64 @@ def validate_strict_schema(schema) -> str | None:
     return validate_response_format(
         {"type": "json_schema", "name": "schema", "strict": True, "json_schema": schema}
     )
+
+
+def function_schema_supports_strict(schema: dict) -> bool:
+    """Check the function schema against the subset shared with fine-tuned models."""
+
+    def supported_fragment(fragment: object, depth: int = 0) -> bool:
+        if not isinstance(fragment, dict) or depth > 5:
+            return False
+        if not fragment.keys() <= {
+            "type",
+            "title",
+            "description",
+            "properties",
+            "required",
+            "additionalProperties",
+            "items",
+            "$defs",
+            "$ref",
+            "anyOf",
+            "enum",
+            "const",
+        }:
+            return False
+        kind = fragment.get("type")
+        if isinstance(kind, list):
+            kind = next((value for value in kind if value != "null"), None)
+        if kind == "object":
+            properties, required = fragment.get("properties"), fragment.get("required")
+            if not (
+                isinstance(properties, dict)
+                and isinstance(required, list)
+                and len(properties) == len(required)
+                and all(name in required for name in properties)
+                and fragment.get("additionalProperties") is False
+            ):
+                return False
+        if kind == "array" and "items" not in fragment:
+            return False
+        if "$ref" in fragment:
+            reference = fragment["$ref"]
+            return (
+                isinstance(reference, str)
+                and (reference == "#" or reference.startswith("#/$defs/"))
+                and fragment.keys() <= {"$ref", "title", "description"}
+            )
+        if kind is None and ("anyOf" not in fragment or "enum" in fragment):
+            return False
+        for key in ("properties", "$defs"):
+            children = fragment.get(key, {})
+            if not isinstance(children, dict) or not all(
+                supported_fragment(child, depth + 1) for child in children.values()
+            ):
+                return False
+        if "items" in fragment and not supported_fragment(fragment["items"], depth + 1):
+            return False
+        alternatives = fragment.get("anyOf", [])
+        return isinstance(alternatives, list) and all(
+            supported_fragment(child, depth + 1) for child in alternatives
+        )
+
+    return supported_fragment(schema) and validate_schema(schema) is None

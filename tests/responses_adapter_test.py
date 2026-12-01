@@ -2831,7 +2831,7 @@ async def test_openai_responses_tool_response_adapter_content_branches() -> None
         response=FileContent(
             name="doc.pdf",
             mime_type="application/pdf",
-            data=bytes([0xFF, 0x00, 0x01]),
+            data=b"%PDF",
         ),
     ) == [
         {
@@ -2839,7 +2839,7 @@ async def test_openai_responses_tool_response_adapter_content_branches() -> None
                 {
                     "type": "input_file",
                     "filename": "doc.pdf",
-                    "file_data": "data:application/pdf;base64,/wAB",
+                    "file_data": "data:application/pdf;base64,JVBERg==",
                 }
             ],
             "call_id": "call-pdf",
@@ -4006,6 +4006,54 @@ async def test_responses_tool_bundle_uses_toolkit_namespaces_for_function_tools(
     assert isinstance(beta_result, JsonContent)
     assert alpha_result.json == {"ok": True, "args": {"value": "alpha"}}
     assert beta_result.json == {"ok": True, "args": {"value": "beta"}}
+
+
+@pytest.mark.asyncio
+async def test_responses_portable_tool_uses_strict_only_for_compatible_schema():
+    class PortableTool(FunctionTool):
+        async def execute(self, context, **kwargs):
+            assert kwargs == {}
+            return ErrorContent(text='"symbol" is a required property', code=1002)
+
+    schema = {
+        "type": "object",
+        "properties": {"symbol": {"type": ["string", "null"]}},
+        "required": ["symbol"],
+        "additionalProperties": False,
+    }
+    strict = PortableTool(
+        name="strict_schema",
+        input_schema=schema,
+        strict=False,
+        validates_input_in_executor=True,
+    )
+    optional = PortableTool(
+        name="optional",
+        input_schema={**schema, "required": []},
+        strict=False,
+        validates_input_in_executor=True,
+    )
+    bundle = ResponsesToolBundle(
+        toolkits=[Toolkit(name="quotes", tools=[strict, optional])]
+    )
+    functions = bundle.to_json()[0]["tools"]
+    assert [function["strict"] for function in functions] == [True, False]
+    assert functions[0]["parameters"] == schema
+    assert functions[1]["parameters"]["required"] == []
+
+    result = await bundle.execute(
+        context=ToolContext(caller=_FakeParticipant()),
+        tool_call=ResponseFunctionToolCall(
+            id="call-quotes",
+            name="strict_schema",
+            namespace="quotes",
+            call_id="call-quotes",
+            arguments="{}",
+            type="function_call",
+            status="completed",
+        ),
+    )
+    assert isinstance(result, ErrorContent) and result.code == 1002
 
 
 @pytest.mark.asyncio
