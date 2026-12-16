@@ -295,7 +295,16 @@ def test_gpt_6_models_use_documented_context_window_and_default() -> None:
     adapter = OpenAIResponsesAdapter()
 
     assert adapter.default_model() == "gpt-6.1-sol"
-    for model in ("gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"):
+    for model in (
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6.1-sol",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+    ):
         assert adapter.context_window_size(model) == 1_050_000
         info = next(info for info in adapter.list_models() if info.name == model)
         assert info.pricing is not None
@@ -2107,6 +2116,35 @@ def test_store_usage_publishes_otel_usage_metrics(monkeypatch: pytest.MonkeyPatc
         },
         context_window_used=18,
         context_window_size=400000,
+    )
+
+
+def test_astra_usage_counts_fully_cached_input_and_long_lived_writes_once() -> None:
+    model = "gpt-6.3-astra"
+    adapter = OpenAIResponsesAdapter(model=model, client=object())
+    context = adapter.create_session()
+    adapter._store_usage(
+        context=context,
+        model=model,
+        usage={
+            "input_tokens": 12_000,
+            "input_tokens_details": {
+                "cached_tokens": 8_000,
+                "cache_write_tokens": 4_000,
+                "cache_write_tokens_details": {"ttl_12h_tokens": 4_000},
+            },
+            "output_tokens": 50,
+        },
+    )
+    assert context.last_usage == SessionUsage(
+        model=model,
+        usage={
+            "cached_tokens": 8_000,
+            "cache_write_tokens_12h": 4_000,
+            "output_tokens": 50,
+        },
+        context_window_used=12_050,
+        context_window_size=1_050_000,
     )
 
 
@@ -4115,6 +4153,10 @@ def test_grok_responses_adapter_declares_provider_capabilities() -> None:
 
     assert adapter.provider_name() == "grok"
     assert adapter.provider_friendly_name() == "Grok"
+    info = next(model for model in adapter.list_models() if model.name == "grok-4.7")
+    assert info.context_window == 500_000
+    assert info.pricing is not None
+    assert info.pricing["input_tokens"] == pytest.approx(2e-6)
     assert adapter.capabilities == GROK_RESPONSES_CAPABILITIES
     assert adapter.context_management_mode() == "standalone"
     assert adapter.compaction_threshold("grok-4.6") == (

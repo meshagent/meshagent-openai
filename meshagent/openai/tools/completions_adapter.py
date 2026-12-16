@@ -20,6 +20,7 @@ from meshagent.agents.adapter import (
     LLMModelInfo,
     SteeringCallback,
     ToolResponseAdapter,
+    llm_model_pricing,
 )
 from meshagent.agents.agent_event_reader import (
     AccumulatingAgentEventReader,
@@ -66,6 +67,7 @@ from meshagent.openai.proxy import (
 )
 from meshagent.openai.tools.usage import (
     normalize_openai_usage,
+    openai_context_used_tokens,
     preprocess_openai_usage,
     track_otel_usage_metrics,
 )
@@ -831,6 +833,9 @@ class OpenAICompletionsAdapter(LLMAdapter):
                 context_window=(
                     int(context_window) if context_window != float("inf") else None
                 ),
+                pricing=llm_model_pricing(provider="openai", model=model)
+                if model
+                else None,
                 supports_attachments=True,
                 accepts=_OPENAI_COMPLETIONS_ACCEPTED_ATTACHMENT_TYPES,
             )
@@ -875,7 +880,7 @@ class OpenAICompletionsAdapter(LLMAdapter):
         flattened_usage = preprocess_openai_usage(model=model, usage=usage_dict)
         if flattened_usage is None:
             return
-        context_used_tokens = self._context_used_tokens_from_usage(flattened_usage)
+        context_used_tokens = openai_context_used_tokens(flattened_usage)
         context.emit_usage_updated(
             SessionUsage(
                 model=model,
@@ -998,17 +1003,6 @@ class OpenAICompletionsAdapter(LLMAdapter):
                 provider="openai",
                 model=self._model,
             )
-        )
-
-    @staticmethod
-    def _context_used_tokens_from_usage(usage: dict[str, float]) -> int:
-        return max(
-            0,
-            int(
-                usage.get("input_tokens", 0.0)
-                + usage.get("cached_tokens", 0.0)
-                + usage.get("output_tokens", 0.0)
-            ),
         )
 
     def _make_tool_response_adapter(self) -> OpenAICompletionsToolResponseAdapter:

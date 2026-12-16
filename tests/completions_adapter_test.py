@@ -48,6 +48,7 @@ def test_openai_completions_adapter_preserves_none_model_branch() -> None:
 
     assert adapter.default_model() is None
     assert adapter.list_models()[0].name is None
+    assert adapter.list_models()[0].pricing is None
     with pytest.raises(
         AttributeError,
         match="'NoneType' object has no attribute 'startswith'",
@@ -430,6 +431,35 @@ def test_store_usage_publishes_otel_usage_metrics(monkeypatch: pytest.MonkeyPatc
         model="gpt-4o-mini",
         usage={"input_tokens": 6.0, "output_tokens": 2.0},
         context_window_used=8,
+    )
+
+
+def test_store_usage_splits_chat_audio_from_text_without_losing_context() -> None:
+    model = "gpt-audio-1.5"
+    adapter = OpenAICompletionsAdapter(model=model, client=object())
+    rates = adapter.list_models()[0].pricing
+    assert rates is not None
+    assert rates["audio_output_tokens"] == 64 / 1_000_000
+    context = adapter.create_session()
+    adapter._store_usage(
+        context=context,
+        model=model,
+        usage={
+            "prompt_tokens": 12,
+            "prompt_tokens_details": {"audio_tokens": 7},
+            "completion_tokens": 5,
+            "completion_tokens_details": {"audio_tokens": 2},
+        },
+    )
+    assert context.last_usage == SessionUsage(
+        model=model,
+        usage={
+            "input_tokens": 5,
+            "audio_input_tokens": 7,
+            "output_tokens": 3,
+            "audio_output_tokens": 2,
+        },
+        context_window_used=17,
     )
 
 

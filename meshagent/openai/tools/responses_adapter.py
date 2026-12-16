@@ -105,6 +105,7 @@ from urllib.parse import unquote_to_bytes, urlparse, urlunparse
 from meshagent.openai.tools.usage import (
     add_usage_metrics,
     normalize_openai_usage,
+    openai_context_used_tokens,
     preprocess_openai_image_generation_usage,
     preprocess_openai_usage,
     track_otel_usage_metrics,
@@ -2163,6 +2164,10 @@ class OpenAIResponsesToolResponseAdapter(ToolResponseAdapter):
 class OpenAIResponsesAdapter(LLMAdapter[dict[str, Any]]):
     _known_models = (
         "gpt-6.1-sol",
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
         "gpt-6-astra",
         "gpt-6-sol",
         "gpt-6-luna",
@@ -2195,7 +2200,10 @@ class OpenAIResponsesAdapter(LLMAdapter[dict[str, Any]]):
         "gpt-5.3-codex": 400000,
         "gpt-5.2": 400000,
         "gpt-5": 400000,
+        "grok-4.7": 500000,
         "grok-4.6": 500000,
+        "grok-4.5": 500000,
+        "grok-4.3": 1_000_000,
         "o1": 200000,
         "o3": 200000,
         "o4": 200000,
@@ -2377,6 +2385,7 @@ class OpenAIResponsesAdapter(LLMAdapter[dict[str, Any]]):
         return self._description or "OpenAI Responses API"
 
     def list_models(self) -> list[LLMModelInfo]:
+        provider = "grok" if self._provider == "grok" else "openai"
         names = list(self._allowed_models or self._known_models)
         if self._allowed_models is None and self._model not in names:
             names.insert(0, self._model)
@@ -2386,7 +2395,7 @@ class OpenAIResponsesAdapter(LLMAdapter[dict[str, Any]]):
                 context_window=int(context_window)
                 if (context_window := self.context_window_size(name)) != float("inf")
                 else None,
-                pricing=llm_model_pricing(provider="openai", model=name),
+                pricing=llm_model_pricing(provider=provider, model=name),
                 supports_attachments=True,
                 accepts=_OPENAI_RESPONSES_ACCEPTED_ATTACHMENT_TYPES,
             )
@@ -3229,7 +3238,7 @@ class OpenAIResponsesAdapter(LLMAdapter[dict[str, Any]]):
             add_usage_metrics(totals=flattened_usage, usage=supplemental_usage)
         if len(flattened_usage) == 0:
             return
-        context_used_tokens = self._context_used_tokens_from_usage(flattened_usage)
+        context_used_tokens = openai_context_used_tokens(flattened_usage)
         if compacted and compaction_threshold is not None:
             context_used_tokens = min(context_used_tokens, compaction_threshold)
         context.emit_usage_updated(
@@ -3245,23 +3254,6 @@ class OpenAIResponsesAdapter(LLMAdapter[dict[str, Any]]):
             provider="openai",
             tokens=flattened_usage,
             annotations=self._annotations,
-        )
-
-    @staticmethod
-    def _context_used_tokens_from_usage(usage: dict[str, float]) -> int:
-        return max(
-            0,
-            int(
-                usage.get("input_tokens", 0.0)
-                + usage.get("cached_tokens", 0.0)
-                + usage.get("output_tokens", 0.0)
-                + usage.get("audio_input_tokens", 0.0)
-                + usage.get("audio_cached_tokens", 0.0)
-                + usage.get("audio_output_tokens", 0.0)
-                + usage.get("image_input_tokens", 0.0)
-                + usage.get("image_cached_tokens", 0.0)
-                + usage.get("image_output_tokens", 0.0)
-            ),
         )
 
     def _should_publish_stream_event(self, *, event: ResponseStreamEvent) -> bool:
@@ -5382,6 +5374,8 @@ class OpenAIResponsesAdapter(LLMAdapter[dict[str, Any]]):
 
 
 class GrokResponsesAdapter(OpenAIResponsesAdapter):
+    _known_models = ("grok-4.6", "grok-4.7", "grok-4.5", "grok-4.3")
+
     def __init__(
         self,
         model: str = "grok-4.6",

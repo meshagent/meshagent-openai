@@ -88,54 +88,78 @@ def preprocess_openai_usage(
     out: dict[str, float] = {}
     saw_modal_details = False
     output_tokens_from_aggregate = False
+    aggregate_input = _to_float(usage.get("input_tokens"))
+    if aggregate_input is None:
+        aggregate_input = _to_float(usage.get("prompt_tokens"))
 
     if input_details is not None:
         cached_details = input_details.get("cached_tokens_details")
         if not isinstance(cached_details, dict):
             cached_details = {}
 
-        cached_text = _to_float(cached_details.get("text_tokens"))
-        cached_audio = _to_float(cached_details.get("audio_tokens"))
-        cached_image = _to_float(cached_details.get("image_tokens"))
-
-        cached_total = _to_float(input_details.get("cached_tokens"))
-        cache_write_total = _to_float(input_details.get("cache_write_tokens"))
-        if cached_text is None and cached_total is not None:
-            cached_text = cached_total
-
-        if cached_text is not None and cached_text > 0:
-            out["cached_tokens"] = cached_text
-        if cached_audio is not None and cached_audio > 0:
-            out["audio_cached_tokens"] = cached_audio
-        if cached_image is not None and cached_image > 0:
-            out["image_cached_tokens"] = cached_image
-        if cache_write_total is not None and cache_write_total > 0:
-            out["cache_write_tokens"] = cache_write_total
+        cached_text = _to_float(cached_details.get("text_tokens")) or 0.0
+        cached_audio = _to_float(cached_details.get("audio_tokens")) or 0.0
+        cached_image = _to_float(cached_details.get("image_tokens")) or 0.0
+        cached_total = _to_float(input_details.get("cached_tokens")) or 0.0
+        cache_write_total = _to_float(input_details.get("cache_write_tokens")) or 0.0
+        if cache_write_total > 0:
+            # The aggregate includes both lifetimes. Older responses only report
+            # the aggregate, which uses the default 30-minute write rate.
+            write_details = input_details.get("cache_write_tokens_details")
+            written_12h = (
+                _to_float(write_details.get("ttl_12h_tokens"))
+                if isinstance(write_details, dict)
+                else None
+            )
+            written_12h = min(cache_write_total, max(0.0, written_12h or 0.0))
+            if written_12h:
+                out["cache_write_tokens_12h"] = written_12h
+            if cache_write_total > written_12h:
+                out["cache_write_tokens"] = cache_write_total - written_12h
+            flattened.pop("cache_write_tokens", None)
 
         text_total = _to_float(input_details.get("text_tokens"))
         audio_total = _to_float(input_details.get("audio_tokens"))
         image_total = _to_float(input_details.get("image_tokens"))
 
-        if text_total is not None:
-            saw_modal_details = True
-            uncached_text = max(
-                0.0,
-                text_total - (cached_text or 0.0) - (cache_write_total or 0.0),
+        saw_modal_details = any(
+            count is not None for count in (text_total, audio_total, image_total)
+        )
+        if text_total is None and aggregate_input is not None:
+            # Chat Completions may include the audio count without a text count.
+            text_total = (
+                aggregate_input
+                - (audio_total or cached_audio)
+                - (image_total or cached_image)
             )
-            if uncached_text > 0:
-                out["input_tokens"] = uncached_text
+        if text_total is not None:
+            # A fully cached prompt has no ordinary input to recover below.
+            flattened.pop("input_tokens", None)
+            flattened.pop("prompt_tokens", None)
+        if cached_total > 0:
+            flattened.pop("cached_tokens", None)
 
-        if audio_total is not None:
-            saw_modal_details = True
-            uncached_audio = max(0.0, audio_total - (cached_audio or 0.0))
-            if uncached_audio > 0:
-                out["audio_input_tokens"] = uncached_audio
-
-        if image_total is not None:
-            saw_modal_details = True
-            uncached_image = max(0.0, image_total - (cached_image or 0.0))
-            if uncached_image > 0:
-                out["image_input_tokens"] = uncached_image
+        # Apply explicit cache hits first. Aggregate reads and writes can span
+        # modalities, so carry any excess past the text portion of the prompt.
+        reads_left = max(0.0, cached_total - cached_text - cached_audio - cached_image)
+        writes_left = max(0.0, cache_write_total)
+        for key, cached_key, total, cached in (
+            ("input_tokens", "cached_tokens", text_total, cached_text),
+            ("audio_input_tokens", "audio_cached_tokens", audio_total, cached_audio),
+            ("image_input_tokens", "image_cached_tokens", image_total, cached_image),
+        ):
+            available = max(0.0, (total or 0.0) - cached)
+            reads = min(available, reads_left)
+            writes = min(available - reads, writes_left)
+            reads_left -= reads
+            writes_left -= writes
+            if cached + reads > 0:
+                out[cached_key] = cached + reads
+            if available > reads + writes:
+                out[key] = available - reads - writes
+        if reads_left:
+            # Usage without an input total can still report cache hits.
+            out["cached_tokens"] = out.get("cached_tokens", 0.0) + reads_left
 
     if output_details is not None:
         text_output = _to_float(output_details.get("text_tokens"))
@@ -156,38 +180,30 @@ def preprocess_openai_usage(
                 out["image_output_tokens"] = image_output
 
     if saw_modal_details:
+        if (
+            input_details is None
+            and aggregate_input is not None
+            and aggregate_input > 0
+        ):
+            out["input_tokens"] = aggregate_input
         if "output_tokens" not in out:
             aggregate_output = _to_float(usage.get("output_tokens"))
             if aggregate_output is None:
                 aggregate_output = _to_float(usage.get("completion_tokens"))
             if aggregate_output is not None and aggregate_output > 0:
-                out["output_tokens"] = aggregate_output
+                text_output = (
+                    aggregate_output
+                    - out.get("audio_output_tokens", 0.0)
+                    - out.get("image_output_tokens", 0.0)
+                )
+                if text_output > 0:
+                    out["output_tokens"] = text_output
                 output_tokens_from_aggregate = True
 
         if "reasoning_tokens" in flattened and not output_tokens_from_aggregate:
             out["reasoning_tokens"] = float(flattened["reasoning_tokens"])
 
         return out
-
-    aggregate_input = _to_float(usage.get("input_tokens"))
-    if aggregate_input is None:
-        aggregate_input = _to_float(usage.get("prompt_tokens"))
-    if input_details is not None:
-        cached_total = _to_float(input_details.get("cached_tokens"))
-        cache_write_total = _to_float(input_details.get("cache_write_tokens"))
-        if cached_total is not None and cached_total > 0:
-            out["cached_tokens"] = cached_total
-        if cache_write_total is not None and cache_write_total > 0:
-            out["cache_write_tokens"] = cache_write_total
-        if aggregate_input is not None and (
-            cached_total is not None or cache_write_total is not None
-        ):
-            uncached_input = max(
-                0.0,
-                aggregate_input - (cached_total or 0.0) - (cache_write_total or 0.0),
-            )
-            if uncached_input > 0:
-                out["input_tokens"] = uncached_input
 
     has_aggregate_output = (
         _to_float(usage.get("output_tokens")) is not None
@@ -206,6 +222,24 @@ def preprocess_openai_usage(
         out[normalized_key] = float(value)
 
     return out
+
+
+def openai_context_used_tokens(usage: dict[str, float]) -> int:
+    """Sum normalized counters once, excluding aggregate and reasoning totals."""
+    fields = (
+        "input_tokens",
+        "cached_tokens",
+        "cache_write_tokens",
+        "cache_write_tokens_12h",
+        "output_tokens",
+        "audio_input_tokens",
+        "audio_cached_tokens",
+        "audio_output_tokens",
+        "image_input_tokens",
+        "image_cached_tokens",
+        "image_output_tokens",
+    )
+    return max(0, int(sum(usage.get(field, 0.0) for field in fields)))
 
 
 def preprocess_openai_image_generation_usage(
